@@ -17,6 +17,7 @@ import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.Toast;
 import android.widget.ArrayAdapter;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -184,12 +185,19 @@ public class SessionInputManager
 	// IME composition and dictation stay local until the user explicitly sends the draft.
 	public void toggleSystemKeyboard()
 	{
+		if (sysKeyboardVisible) {
+			showKeyboard(false, false);
+			return;
+		}
 		if (textDialog != null) return;
 		showKeyboard(false, false);
 		final LinearLayout layout = new LinearLayout(context);
 		layout.setOrientation(LinearLayout.VERTICAL);
 		int padding = (int)(20 * context.getResources().getDisplayMetrics().density);
 		layout.setPadding(padding, 0, padding, 0);
+		final Button directKeyboardBtn = new Button(context);
+		directKeyboardBtn.setText("Bàn phím trực tiếp (Gõ ngay)");
+		layout.addView(directKeyboardBtn, new LinearLayout.LayoutParams(-1, -2));
 		final EditText editor = new EditText(context);
 		// Keep IME focus while sending, but prevent changes to the in-flight draft.
 		editor.setFilters(new android.text.InputFilter[] {
@@ -213,10 +221,7 @@ public class SessionInputManager
 		    android.R.layout.simple_spinner_item, TextSendCoordinator.PasteMode.values());
 		modes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
 		picker.setAdapter(modes);
-		String savedMode = context.getSharedPreferences("remote_text_input", Context.MODE_PRIVATE)
-		    .getString("paste_mode", TextSendCoordinator.PasteMode.TERMINAL.name());
-		try { picker.setSelection(TextSendCoordinator.PasteMode.valueOf(savedMode).ordinal()); }
-		catch (IllegalArgumentException ignored) { picker.setSelection(0); }
+		picker.setSelection(savedPasteMode().ordinal());
 		layout.addView(picker);
 		final AlertDialog dialog = new AlertDialog.Builder(context)
 		    .setTitle("Soạn văn bản")
@@ -228,6 +233,12 @@ public class SessionInputManager
 		textDialog = dialog;
 		textEditor = editor;
 		pasteModePicker = picker;
+		directKeyboardBtn.setOnClickListener(view -> {
+			if (textSender.isPending()) return;
+			savePasteMode(picker);
+			dialog.dismiss();
+			handler.postDelayed(() -> showKeyboard(true, false), 150);
+		});
 		dialog.setOnDismissListener(ignored -> {
 			textDraft = editor.getText().toString();
 			cancelTextSend();
@@ -248,7 +259,7 @@ public class SessionInputManager
 					Toast.makeText(context, "Chưa kết nối máy remote.", Toast.LENGTH_LONG).show();
 					return;
 				}
-				keyboardMapper.reset(this);
+				keyboardMapper.clearlAllModifiers();
 				// Send a physical Enter press, keeping the local draft and dialog intact.
 				boolean pressed = LibFreeRDP.sendKeyEvent(instance, 0x0D, true);
 				boolean released = LibFreeRDP.sendKeyEvent(instance, 0x0D, false);
@@ -272,11 +283,8 @@ public class SessionInputManager
 					Toast.makeText(context, "Chưa kết nối máy remote.", Toast.LENGTH_LONG).show();
 					return;
 				}
-				TextSendCoordinator.PasteMode mode =
-				    (TextSendCoordinator.PasteMode)picker.getSelectedItem();
-				context.getSharedPreferences("remote_text_input", Context.MODE_PRIVATE).edit()
-				    .putString("paste_mode", mode.name()).apply();
-				keyboardMapper.reset(this);
+				TextSendCoordinator.PasteMode mode = savePasteMode(picker);
+				keyboardMapper.clearlAllModifiers();
 				setTextSendBusy(true);
 				long requestId = textSender.begin(textDraft, mode);
 				if (requestId != 0) {
@@ -404,8 +412,10 @@ public class SessionInputManager
 
 		if (state)
 		{
+			sessionView.setFocusable(true);
+			sessionView.setFocusableInTouchMode(true);
 			sessionView.requestFocus();
-			mgr.showSoftInput(sessionView, InputMethodManager.SHOW_IMPLICIT);
+			sessionView.post(() -> mgr.showSoftInput(sessionView, InputMethodManager.SHOW_IMPLICIT));
 		}
 		else
 		{
@@ -421,6 +431,22 @@ public class SessionInputManager
 		if (instance != 0) LibFreeRDP.setClipboardSendListener(instance, null);
 		instance = 0;
 		if (textDialog != null) textDialog.dismiss();
+	}
+
+	private TextSendCoordinator.PasteMode savePasteMode(Spinner picker)
+	{
+		TextSendCoordinator.PasteMode mode = (TextSendCoordinator.PasteMode)picker.getSelectedItem();
+		context.getSharedPreferences("remote_text_input", Context.MODE_PRIVATE).edit()
+		    .putString("paste_mode", mode.name()).apply();
+		return mode;
+	}
+
+	private TextSendCoordinator.PasteMode savedPasteMode()
+	{
+		String savedMode = context.getSharedPreferences("remote_text_input", Context.MODE_PRIVATE)
+		    .getString("paste_mode", TextSendCoordinator.PasteMode.TERMINAL.name());
+		try { return TextSendCoordinator.PasteMode.valueOf(savedMode); }
+		catch (IllegalArgumentException ignored) { return TextSendCoordinator.PasteMode.TERMINAL; }
 	}
 
 	// Forwards a physical-mouse scroll event (e.g. external mouse wheel) into the session.
@@ -444,6 +470,18 @@ public class SessionInputManager
 	{
 		if (instance == 0)
 			return false;
+		int key = event.getKeyCode();
+		if (key == KeyEvent.KEYCODE_COPY || key == KeyEvent.KEYCODE_PASTE)
+		{
+			if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 &&
+			    !textSender.isPending())
+			{
+				keyboardMapper.clearlAllModifiers();
+				if (!textSender.sendShortcut(savedPasteMode(), key == KeyEvent.KEYCODE_COPY))
+					Toast.makeText(context, "Không gửi được phím sao chép hoặc dán.", Toast.LENGTH_SHORT).show();
+			}
+			return true;
+		}
 		return keyboardMapper.processAndroidKeyEvent(event);
 	}
 

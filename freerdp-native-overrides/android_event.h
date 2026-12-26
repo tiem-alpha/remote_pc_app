@@ -53,6 +53,7 @@ typedef struct
 {
 	int size;
 	int count;
+	int head;
 	HANDLE isSet;
 	ANDROID_EVENT** events;
 } ANDROID_EVENT_QUEUE;

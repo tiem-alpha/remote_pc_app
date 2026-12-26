@@ -167,7 +167,6 @@ public class LibFreeRDP
 
 	private static native boolean freerdp_is_unicode_input_supported(long inst);
 
-	private static native boolean freerdp_send_clipboard_data(long inst, String data);
 	private static native boolean freerdp_send_clipboard_data_with_id(long inst, byte[] data,
 	                                                                long requestId);
 
@@ -604,7 +603,8 @@ public class LibFreeRDP
 
 	public static boolean sendClipboardData(long inst, String data)
 	{
-		return freerdp_send_clipboard_data(inst, data);
+		// ID zero is ordinary synchronization, with no paste shortcut on ACK.
+		return sendClipboardDataWithId(inst, data == null ? "" : data, 0);
 	}
 
 	public static boolean sendClipboardImageData(long inst, byte[] data, String mimeType)

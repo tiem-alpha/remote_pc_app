@@ -45,9 +45,10 @@ public final class TextSendCoordinator {
 
     public long begin(String draft, PasteMode pasteMode) {
         if (pendingId != 0 || draft.isEmpty()) return 0;
+        String text = Normalizer.normalize(draft, Normalizer.Form.NFC);
         pendingId = NEXT_ID.incrementAndGet();
         mode = pasteMode;
-        if (!transport.sendClipboard(Normalizer.normalize(draft, Normalizer.Form.NFC), pendingId))
+        if (!transport.sendClipboard(text, pendingId))
             finish(Result.CLIPBOARD_FAILED);
         return pendingId;
     }
@@ -60,10 +61,26 @@ public final class TextSendCoordinator {
             finish(Result.CLIPBOARD_FAILED);
             return;
         }
+        finish(sendChord(mode.keys) ? Result.SENT : Result.KEY_FAILED);
+    }
+
+    // Dedicated Android Copy/Paste keys act on the remote selection and clipboard.
+    public boolean sendShortcut(PasteMode target, boolean copy) {
+        if (isPending()) return false;
+        if (!copy) return sendChord(target.keys);
+        switch (target) {
+            case TERMINAL: return sendChord(0xA2, 0xA0, 0x43);
+            case MAC: return sendChord(0x5B, 0x43);
+            case SHIFT_INSERT: return sendChord(0xA2, 0x2D);
+            default: return sendChord(0xA2, 0x43);
+        }
+    }
+
+    private boolean sendChord(int... keys) {
         boolean sent = true;
         int attempted = 0;
         try {
-            for (int key : mode.keys) {
+            for (int key : keys) {
                 attempted++;
                 if (!transport.sendKey(key, true)) {
                     sent = false;
@@ -73,9 +90,9 @@ public final class TextSendCoordinator {
         } finally {
             // Always release every attempted key, even if a key-down was rejected.
             for (int i = attempted - 1; i >= 0; i--)
-                sent = transport.sendKey(mode.keys[i], false) && sent;
-            finish(sent ? Result.SENT : Result.KEY_FAILED);
+                sent = transport.sendKey(keys[i], false) && sent;
         }
+        return sent;
     }
 
     public void timeout(long requestId) {

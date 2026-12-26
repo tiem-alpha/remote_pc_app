@@ -25,6 +25,7 @@
 
 #include <winpr/crt.h>
 #include <winpr/stream.h>
+#include <winpr/string.h>
 
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cliprdr.h>
@@ -103,6 +104,11 @@ UINT android_cliprdr_send_client_format_list(CliprdrClientContext* cliprdr)
 	rc = afc->cliprdr->ClientFormatList(afc->cliprdr, &formatList);
 fail:
 	free(pFormatIds);
+	if (formats)
+	{
+		for (UINT32 index = 0; index < numFormats; index++)
+			free(formats[index].formatName);
+	}
 	free(formats);
 	return rc;
 }
@@ -246,6 +252,15 @@ static UINT android_cliprdr_server_format_list(CliprdrClientContext* cliprdr,
 	/* A remote copy supersedes the text we were about to paste. */
 	android_cliprdr_complete_text_send(afc, FALSE);
 
+	CLIPRDR_FORMAT_LIST_RESPONSE response = WINPR_C_ARRAY_INIT;
+	response.common.msgType = CB_FORMAT_LIST_RESPONSE;
+	response.common.msgFlags = CB_RESPONSE_OK;
+	if (!cliprdr->ClientFormatListResponse)
+		return ERROR_INVALID_PARAMETER;
+	rc = cliprdr->ClientFormatListResponse(cliprdr, &response);
+	if (rc != CHANNEL_RC_OK)
+		return rc;
+
 	if (formatList->numFormats < 1)
 		return CHANNEL_RC_OK;
 
@@ -269,29 +284,18 @@ static UINT android_cliprdr_server_format_list(CliprdrClientContext* cliprdr,
 		}
 	}
 
-	/* Text formats take priority over image formats. Request the best available text format
-	 * first; if none is found, fall back to image. */
+	/* Servers can advertise legacy ANSI before Unicode. */
+	UINT32 textFormat = 0;
 	for (UINT32 index = 0; index < afc->numServerFormats; index++)
 	{
-		format = &(afc->serverFormats[index]);
-
-		if (format->formatId == CF_UNICODETEXT)
-		{
-			if ((rc = android_cliprdr_send_client_format_data_request(cliprdr, CF_UNICODETEXT)) !=
-			    CHANNEL_RC_OK)
-				return rc;
-
-			return CHANNEL_RC_OK;
-		}
-		else if (format->formatId == CF_TEXT)
-		{
-			if ((rc = android_cliprdr_send_client_format_data_request(cliprdr, CF_TEXT)) !=
-			    CHANNEL_RC_OK)
-				return rc;
-
-			return CHANNEL_RC_OK;
-		}
+		const UINT32 id = afc->serverFormats[index].formatId;
+		if (id == CF_UNICODETEXT)
+			return android_cliprdr_send_client_format_data_request(cliprdr, id);
+		if (id == CF_TEXT)
+			textFormat = id;
 	}
+	if (textFormat)
+		return android_cliprdr_send_client_format_data_request(cliprdr, textFormat);
 
 	/* No text format found — request the first available image format. */
 	for (UINT32 index = 0; index < afc->numServerFormats; index++)
@@ -449,6 +453,12 @@ android_cliprdr_server_format_data_response(CliprdrClientContext* cliprdr,
 
 	uint32_t size = formatDataResponse->common.dataLen;
 
+	if ((formatDataResponse->common.msgFlags & CB_RESPONSE_FAIL) || !size ||
+	    !formatDataResponse->requestedFormatData)
+	{
+		(void)SetEvent(afc->clipboardRequestEvent);
+		return CHANNEL_RC_OK;
+	}
 	if (!ClipboardSetData(afc->clipboard, formatId, formatDataResponse->requestedFormatData, size))
 		return ERROR_INTERNAL_ERROR;
 
@@ -460,17 +470,46 @@ android_cliprdr_server_format_data_response(CliprdrClientContext* cliprdr,
 		case CF_UNICODETEXT:
 		{
 			JNIEnv* env = nullptr;
-			UINT32 plainFormatId = ClipboardRegisterFormat(afc->clipboard, "text/plain");
-			char* data = (char*)ClipboardGetData(afc->clipboard, plainFormatId, &size);
-			if (!data)
+			size_t length = 0;
+			WCHAR* utf16 = nullptr;
+			if (formatId == CF_UNICODETEXT)
+			{
+				/* RDP Unicode text is UTF-16LE. Avoid converting via legacy text/plain,
+				 * which can turn non-ASCII characters into literal escape sequences. */
+				const BYTE* bytes = formatDataResponse->requestedFormatData;
+				utf16 = calloc(size / 2 + 1, sizeof(WCHAR));
+				if (!utf16)
+					break;
+				for (size_t i = 0; i + 1 < size; i += 2)
+				{
+					const WCHAR ch = bytes[i] | ((UINT16)bytes[i + 1] << 8);
+					if (!ch)
+						break;
+					if (ch == '\n' && length && utf16[length - 1] == '\r')
+						length--;
+					utf16[length++] = ch;
+				}
+			}
+			else
+			{
+				UINT32 plainFormatId = ClipboardRegisterFormat(afc->clipboard, "text/plain");
+				char* data = (char*)ClipboardGetData(afc->clipboard, plainFormatId, &size);
+				if (!data)
+					break;
+				utf16 = ConvertUtf8NToWCharAlloc(data, strnlen(data, size), &length);
+				free(data);
+			}
+			if (!utf16)
 				break;
 			jboolean attached = jni_attach_thread(&env);
-			size = strnlen(data, size);
-			jstring jdata = jniNewStringUTF(env, data, size);
-			freerdp_callback("OnRemoteClipboardChanged", "(JLjava/lang/String;)V", (jlong)instance,
-			                 jdata);
-			(*env)->DeleteLocalRef(env, jdata);
-			free(data);
+			jstring jdata = (*env)->NewString(env, (const jchar*)utf16, (jsize)length);
+			free(utf16);
+			if (jdata)
+			{
+				freerdp_callback("OnRemoteClipboardChanged", "(JLjava/lang/String;)V",
+				                 (jlong)instance, jdata);
+				(*env)->DeleteLocalRef(env, jdata);
+			}
 
 			if (attached == JNI_TRUE)
 				jni_detach_thread();

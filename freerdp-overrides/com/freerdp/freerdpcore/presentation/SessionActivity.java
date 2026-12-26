@@ -139,6 +139,8 @@ public class SessionActivity extends AppCompatActivity
 	private SessionViewModel sessionViewModel;
 	private ScrollView2D scrollView;
 	private ClipboardManagerProxy mClipboardManager;
+	private boolean syncClipboardOnFocus = true;
+	private volatile boolean receivedRemoteText;
 	private SessionInputManager inputManager;
 	private SessionDialogs dialogs;
 
@@ -313,7 +315,13 @@ public class SessionActivity extends AppCompatActivity
 		if (hasFocus)
 		{
 			hideSystemBars();
-			mClipboardManager.getPrimaryClipManually();
+			// Closing the editor also restores focus. Replaying the phone's previous
+			// clipboard here can overwrite a draft before the remote reads it.
+			if (syncClipboardOnFocus)
+			{
+				syncClipboardOnFocus = false;
+				mClipboardManager.getPrimaryClipManually();
+			}
 		}
 	}
 
@@ -339,6 +347,7 @@ public class SessionActivity extends AppCompatActivity
 	@Override protected void onPause()
 	{
 		super.onPause();
+		syncClipboardOnFocus = true;
 		Log.v(TAG, "Session.onPause");
 		if (activeSession == this)
 			activeSession = null;
@@ -830,7 +839,7 @@ public class SessionActivity extends AppCompatActivity
 	@Override public void OnRemoteClipboardChanged(String data)
 	{
 		if (inputManager != null) inputManager.onRemoteClipboardReplaced();
-		Log.v(TAG, "OnRemoteClipboardChanged: " + data);
+		receivedRemoteText = true;
 		mClipboardManager.setClipboardData(data);
 	}
 
@@ -909,9 +918,15 @@ public class SessionActivity extends AppCompatActivity
 	@Override public void onClipboardChanged(String data)
 	{
 		if (inputManager != null && inputManager.isTextSendPending()) return;
-		Log.v(TAG, "onClipboardChanged: " + data);
-		if (session != null)
-			LibFreeRDP.sendClipboardData(session.getInstance(), data);
+		// ClipboardManagerProxy labels its own writes. Do not echo them back to RDP.
+		if (receivedRemoteText)
+		{
+			android.content.ClipDescription clip =
+			    getSystemService(android.content.ClipboardManager.class).getPrimaryClipDescription();
+			if (clip != null && "rdp-clipboard".equals(clip.getLabel())) return;
+			receivedRemoteText = false;
+		}
+		if (session != null) LibFreeRDP.sendClipboardData(session.getInstance(), data);
 	}
 
 	@Override public void onClipboardImageChanged(byte[] data, String mimeType)

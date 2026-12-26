@@ -132,4 +132,32 @@ public class TextSendCoordinatorTest {
         assertEquals(Arrays.asList(Result.CLIPBOARD_FAILED), results);
         assertTrue(transport.keys.isEmpty());
     }
+
+    @Test public void dedicatedKeysUseRemoteClipboardWithoutSubmittingDraft() {
+        FakeTransport transport = new FakeTransport();
+        TextSendCoordinator sender = new TextSendCoordinator(transport, result -> fail());
+        assertTrue(sender.sendShortcut(PasteMode.TERMINAL, true));
+        assertEquals(Arrays.asList("162+", "160+", "67+", "67-", "160-", "162-"), transport.keys);
+        transport.keys.clear();
+        assertTrue(sender.sendShortcut(PasteMode.DESKTOP, false));
+        assertEquals(Arrays.asList("162+", "86+", "86-", "162-"), transport.keys);
+        assertNull(transport.clipboard);
+        sender.begin("draft", PasteMode.DESKTOP);
+        transport.keys.clear();
+        assertFalse(sender.sendShortcut(PasteMode.DESKTOP, true));
+        assertFalse(sender.sendShortcut(PasteMode.DESKTOP, false));
+        assertTrue(transport.keys.isEmpty());
+    }
+
+    @Test public void vietnameseUsesOneClipboardTransferWithoutTypingIndividualAccents() {
+        FakeTransport transport = new FakeTransport();
+        TextSendCoordinator sender = new TextSendCoordinator(transport, result -> {});
+        String sample = "Đây là tôi đang test việc copy paste, đây là bản thử nghiệm";
+        long id = sender.begin(sample, PasteMode.DESKTOP);
+        assertTrue(id > 0);
+        assertEquals(sample, transport.clipboard);
+        assertTrue(transport.keys.isEmpty());
+        sender.onClipboardReady(id, true);
+        assertEquals(Arrays.asList("162+", "86+", "86-", "162-"), transport.keys);
+    }
 }

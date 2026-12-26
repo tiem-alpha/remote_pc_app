@@ -13,6 +13,8 @@
 #include <freerdp/config.h>
 
 #include <winpr/crt.h>
+#include <pthread.h>
+#include <limits.h>
 
 #include <freerdp/freerdp.h>
 #include <freerdp/log.h>
@@ -23,60 +25,56 @@
 #include "android_cliprdr.h"
 #include "android_jni_callback.h"
 
+/* Android input and the RDP worker access the queue concurrently. Keep the
+ * lock only while moving pointers, never while calling into FreeRDP. */
+static pthread_mutex_t queueLock = PTHREAD_MUTEX_INITIALIZER;
+
 BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
 {
-	androidContext* aCtx = (androidContext*)inst->context;
-
-	if (aCtx->event_queue->count >= aCtx->event_queue->size)
+	BOOL ok = FALSE;
+	if (!inst || !inst->context || !event)
+		return FALSE;
+	pthread_mutex_lock(&queueLock);
+	ANDROID_EVENT_QUEUE* queue = ((androidContext*)inst->context)->event_queue;
+	if (!queue)
+		goto done;
+	if (queue->count == queue->size)
 	{
-		size_t new_size = aCtx->event_queue->size;
-		do
-		{
-			if (new_size >= SIZE_MAX - 128ull)
-				return FALSE;
-
-			new_size += 128ull;
-		} while (new_size <= aCtx->event_queue->count);
-		void* new_events =
-		    realloc((void*)aCtx->event_queue->events, sizeof(ANDROID_EVENT*) * new_size);
-
-		if (!new_events)
-			return FALSE;
-
-		aCtx->event_queue->events = new_events;
-		aCtx->event_queue->size = new_size;
+		if (queue->size > INT_MAX / 2)
+			goto done;
+		const int capacity = queue->size * 2;
+		ANDROID_EVENT** events = calloc(capacity, sizeof(*events));
+		if (!events)
+			goto done;
+		for (int i = 0; i < queue->count; i++)
+			events[i] = queue->events[(queue->head + i) % queue->size];
+		free(queue->events);
+		queue->events = events;
+		queue->head = 0;
+		queue->size = capacity;
 	}
-
-	aCtx->event_queue->events[(aCtx->event_queue->count)++] = event;
-	return SetEvent(aCtx->event_queue->isSet);
-}
-
-static ANDROID_EVENT* android_peek_event(ANDROID_EVENT_QUEUE* queue)
-{
-	ANDROID_EVENT* event;
-
-	if (queue->count < 1)
-		return nullptr;
-
-	event = queue->events[0];
-	return event;
+	if (SetEvent(queue->isSet))
+	{
+		queue->events[(queue->head + queue->count) % queue->size] = event;
+		queue->count++;
+		ok = TRUE;
+	}
+done:
+	pthread_mutex_unlock(&queueLock);
+	return ok;
 }
 
 static ANDROID_EVENT* android_pop_event(ANDROID_EVENT_QUEUE* queue)
 {
-	ANDROID_EVENT* event;
-
-	if (queue->count < 1)
-		return nullptr;
-
-	event = queue->events[0];
-	(queue->count)--;
-
-	for (size_t i = 0; i < queue->count; i++)
+	ANDROID_EVENT* event = nullptr;
+	pthread_mutex_lock(&queueLock);
+	if (queue->count > 0)
 	{
-		queue->events[i] = queue->events[i + 1];
+		event = queue->events[queue->head];
+		queue->head = (queue->head + 1) % queue->size;
+		queue->count--;
 	}
-
+	pthread_mutex_unlock(&queueLock);
 	return event;
 }
 
@@ -90,13 +88,14 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 	context = inst->context;
 	WINPR_ASSERT(context);
 
-	while (android_peek_event(queue))
+	/* Let the network loop service the desktop even under continuous typing. */
+	for (int i = 0; i < 64; i++)
 	{
+		ANDROID_EVENT* event = android_pop_event(queue);
+		if (!event)
+			return TRUE;
 		BOOL rc = FALSE;
 		androidContext* afc = (androidContext*)context;
-		ANDROID_EVENT* event = android_pop_event(queue);
-
-		WINPR_ASSERT(event);
 
 		switch (event->type)
 		{
@@ -169,7 +168,10 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 			return FALSE;
 	}
 
-	return TRUE;
+	pthread_mutex_lock(&queueLock);
+	const BOOL ready = queue->count == 0 || SetEvent(queue->isSet);
+	pthread_mutex_unlock(&queueLock);
+	return ready;
 }
 
 /* Use real UTF-8 bytes, not JNI modified UTF-8, so supplementary characters
@@ -179,7 +181,7 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1send_1clipboard_1data_
     JNIEnv* env, jclass cls, jlong instance, jbyteArray data, jlong requestId)
 {
 	WINPR_UNUSED(cls);
-	if (!instance || !data || requestId <= 0)
+	if (!instance || !data || requestId < 0)
 		return JNI_FALSE;
 	jsize length = (*env)->GetArrayLength(env, data);
 	jbyte* bytes = (*env)->GetByteArrayElements(env, data, nullptr);
@@ -392,7 +394,9 @@ BOOL android_event_queue_init(freerdp* inst)
 		return FALSE;
 	}
 
+	pthread_mutex_lock(&queueLock);
 	aCtx->event_queue = queue;
+	pthread_mutex_unlock(&queueLock);
 	return TRUE;
 }
 
@@ -405,10 +409,16 @@ void android_event_queue_uninit(freerdp* inst)
 		return;
 
 	aCtx = (androidContext*)inst->context;
+	pthread_mutex_lock(&queueLock);
 	queue = aCtx->event_queue;
+	aCtx->event_queue = nullptr;
+	pthread_mutex_unlock(&queueLock);
 
 	if (queue)
 	{
+		ANDROID_EVENT* event;
+		while ((event = android_pop_event(queue)) != nullptr)
+			android_event_free(event);
 		if (queue->isSet)
 		{
 			(void)CloseHandle(queue->isSet);
